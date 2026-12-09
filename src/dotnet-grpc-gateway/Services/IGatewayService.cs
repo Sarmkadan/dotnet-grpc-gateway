@@ -84,11 +84,13 @@ public interface IGatewayService
 public class GatewayService : IGatewayService
 {
     private readonly IUnitOfWork _unitOfWork;
+    private readonly ILogger<GatewayService> _logger;
     private GatewayConfiguration? _currentConfig;
 
-    public GatewayService(IUnitOfWork unitOfWork)
+    public GatewayService(IUnitOfWork unitOfWork, ILogger<GatewayService> logger)
     {
         _unitOfWork = unitOfWork ?? throw new ArgumentNullException(nameof(unitOfWork));
+        _logger = logger ?? throw new ArgumentNullException(nameof(logger));
     }
 
     public async Task<GatewayConfiguration> GetConfigurationAsync()
@@ -163,6 +165,8 @@ public class GatewayService : IGatewayService
                 throw new InvalidOperationException($"Service '{service.Name}' already registered");
 
             await _unitOfWork.Services.RegisterAsync(service);
+
+            ServiceDiscoveryLog.ServiceRegistered(_logger, service.Id, service.Name, service.Host);
         }
         catch (InvalidOperationException ex)
         {
@@ -193,6 +197,8 @@ public class GatewayService : IGatewayService
             }
 
             await _unitOfWork.Services.UnregisterAsync(serviceId);
+
+            ServiceDiscoveryLog.ServiceUnregistered(_logger, serviceId, service.Name);
         }
         catch (ServiceNotFoundException)
         {
