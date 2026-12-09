@@ -5,8 +5,10 @@
 // =============================================================================
 
 using System.Diagnostics;
+using System.Globalization;
 using System.Text;
 using DotNetGrpcGateway.Extensions;
+using DotNetGrpcGateway.Infrastructure;
 using DotNetGrpcGateway.Options;
 using Microsoft.Extensions.Options;
 
@@ -49,6 +51,15 @@ public class RequestLoggingMiddleware
             return;
         }
 
+        // Every log entry written while this request is in flight carries the correlation ID.
+        using var scope = _logger.BeginScope(new Dictionary<string, object>
+        {
+            ["CorrelationId"] = GetCorrelationId(context)
+        });
+
+        var grpcMethod = GetGrpcMethod(context);
+        RequestLoggingMiddlewareLog.RequestStarted(_logger, grpcMethod, context.Request.Path.Value ?? string.Empty);
+
         var stopwatch = Stopwatch.StartNew();
         var originalResponseBody = context.Response.Body;
 
@@ -69,7 +80,7 @@ public class RequestLoggingMiddleware
 
             stopwatch.Stop();
 
-            await LogCompletedRequestAsync(context, stopwatch.ElapsedMilliseconds, requestBodyBytes, responseBodyBuffer);
+            LogCompletedRequest(context, grpcMethod, stopwatch.ElapsedMilliseconds, requestBodyBytes, responseBodyBuffer);
 
             responseBodyBuffer.Seek(0, SeekOrigin.Begin);
             await responseBodyBuffer.CopyToAsync(originalResponseBody);
@@ -77,9 +88,8 @@ public class RequestLoggingMiddleware
         catch (Exception ex)
         {
             stopwatch.Stop();
-            _logger.LogError(ex,
-                "Unhandled exception. Method={GrpcMethod} Path={Path} Duration={ElapsedMs}ms",
-                GetGrpcMethod(context), context.Request.Path, stopwatch.ElapsedMilliseconds);
+            RequestLoggingMiddlewareLog.RequestFailed(
+                _logger, ex, grpcMethod, context.Request.Path.Value ?? string.Empty, stopwatch.ElapsedMilliseconds);
             throw;
         }
         finally
@@ -88,60 +98,49 @@ public class RequestLoggingMiddleware
         }
     }
 
-    private async Task LogCompletedRequestAsync(
+    private void LogCompletedRequest(
         HttpContext context,
+        string grpcMethod,
         long elapsedMs,
         long requestBodyBytes,
         MemoryStream responseBodyBuffer)
     {
-        var request = context.Request;
         var response = context.Response;
-        var grpcMethod = GetGrpcMethod(context);
         var upstream = GetUpstreamAddress(context);
+        var timestamp = DateTime.UtcNow.ToString("yyyy-MM-ddTHH:mm:ss.fffZ", CultureInfo.InvariantCulture);
+        var status = response.StatusCode;
 
-        var logLevel = response.StatusCode >= 500 ? LogLevel.Error
-                     : response.StatusCode >= 400 ? LogLevel.Warning
+        var logLevel = status >= 500 ? LogLevel.Error
+                     : status >= 400 ? LogLevel.Warning
                      : LogLevel.Information;
 
         switch (_options.Verbosity)
         {
             case RequestLoggingVerbosity.Minimal:
-                _logger.Log(logLevel,
-                    "[{Timestamp}] gRPC {GrpcMethod} {Status} {ElapsedMs}ms",
-                    DateTime.UtcNow.ToString("yyyy-MM-ddTHH:mm:ss.fffZ", System.Globalization.CultureInfo.InvariantCulture),
-                    grpcMethod,
-                    response.StatusCode,
-                    elapsedMs);
+                RequestLoggingMiddlewareLog.RequestCompletedMinimal(
+                    _logger, logLevel, timestamp, grpcMethod, status, elapsedMs);
                 break;
 
             case RequestLoggingVerbosity.Normal:
-                _logger.Log(logLevel,
-                    "[{Timestamp}] gRPC {GrpcMethod} upstream={Upstream} {Status} {ElapsedMs}ms {@RequestHeaders}",
-                    DateTime.UtcNow.ToString("yyyy-MM-ddTHH:mm:ss.fffZ", System.Globalization.CultureInfo.InvariantCulture),
-                    grpcMethod,
-                    upstream,
-                    response.StatusCode,
-                    elapsedMs,
-                    GetSafeHeaders(request.Headers));
+                RequestLoggingMiddlewareLog.RequestCompletedNormal(
+                    _logger, logLevel, timestamp, grpcMethod, upstream, status, elapsedMs,
+                    GetSafeHeaders(context.Request.Headers));
                 break;
 
             case RequestLoggingVerbosity.Verbose:
             default:
-                var responseBodyBytes = responseBodyBuffer.Length;
-                _logger.Log(logLevel,
-                    "[{Timestamp}] gRPC {GrpcMethod} upstream={Upstream} {Status} {ElapsedMs}ms " +
-                    "req_bytes={RequestBytes} res_bytes={ResponseBytes} {@RequestHeaders}",
-                    DateTime.UtcNow.ToString("yyyy-MM-ddTHH:mm:ss.fffZ", System.Globalization.CultureInfo.InvariantCulture),
-                    grpcMethod,
-                    upstream,
-                    response.StatusCode,
-                    elapsedMs,
-                    requestBodyBytes,
-                    responseBodyBytes,
-                    GetSafeHeaders(request.Headers));
+                RequestLoggingMiddlewareLog.RequestCompletedVerbose(
+                    _logger, logLevel, timestamp, grpcMethod, upstream, status, elapsedMs,
+                    requestBodyBytes, responseBodyBuffer.Length, GetSafeHeaders(context.Request.Headers));
                 break;
         }
     }
+
+    /// <summary>
+    /// Uses the correlation ID from <see cref="RequestContextAccessor"/> when present, otherwise the ASP.NET trace identifier.
+    /// </summary>
+    private static string GetCorrelationId(HttpContext context) =>
+        RequestContextAccessor.Current?.CorrelationId ?? context.TraceIdentifier;
 
     /// <summary>
     /// Resolves the gRPC method name from the request path or the gRPC-method header.
