@@ -77,13 +77,19 @@ public class ServiceDiscoveryService : IServiceDiscoveryService
                 healthReport.RecordCheckResult(false, responseTime, ex.Message);
                 healthReport.AddDiagnosticMessage($"Health check failed: {ex.Message}");
 
-                _logger.LogError(ex, "Health check failed for service {ServiceId}", serviceId);
+                ServiceDiscoveryLog.HealthCheckFailed(_logger, service.Name, ex.Message);
                 throw new ServiceUnavailableException(service.Name, ex.Message);
             }
         }
+        catch (ServiceUnavailableException)
+        {
+            // Already logged with the service name above.
+            throw;
+        }
         catch (Exception ex)
         {
-            _logger.LogError(ex, "Error performing health check for service {ServiceId}", serviceId);
+            // Lookup/persistence failure before the health check ran; the service name may be unavailable.
+            ServiceDiscoveryLog.ServiceResolutionFailed(_logger, ex, serviceId);
             throw;
         }
     }
@@ -107,24 +113,34 @@ public class ServiceDiscoveryService : IServiceDiscoveryService
     {
         var service = await _unitOfWork.Services.GetByIdAsync(serviceId);
         if (service is null)
+        {
+            ServiceDiscoveryLog.ServiceResolutionFailed(_logger, null, serviceId);
             throw new ServiceNotFoundException("unknown");
+        }
 
         service.UpdateHealthStatus(isHealthy, errorMessage);
         await _unitOfWork.Services.UpdateAsync(service);
 
-        _logger.LogInformation(
-            "Service {ServiceName} health status updated to {Status}",
+        ServiceDiscoveryLog.HealthStatusUpdated(
+            _logger,
             service.Name,
             isHealthy ? "Healthy" : "Unhealthy");
     }
 
     public async Task<List<GrpcService>> DiscoverAvailableServicesAsync()
     {
-        return await _unitOfWork.Services.GetActiveAsync();
+        ServiceDiscoveryLog.ActiveDiscoveryStarted(_logger);
+
+        var active = await _unitOfWork.Services.GetActiveAsync();
+
+        ServiceDiscoveryLog.ActiveDiscoveryCompleted(_logger, active.Count);
+        return active;
     }
 
     public async Task<Dictionary<int, ServiceHealthStatus>> GetAllServicesHealthAsync()
     {
+        ServiceDiscoveryLog.DiscoveryRefreshStarted(_logger);
+
         var services = await _unitOfWork.Services.GetAllAsync();
         var health = new Dictionary<int, ServiceHealthStatus>();
 
@@ -136,6 +152,13 @@ public class ServiceDiscoveryService : IServiceDiscoveryService
 
             health[service.Id] = status;
         }
+
+        var healthyCount = health.Values.Count(s => s == ServiceHealthStatus.Healthy);
+        ServiceDiscoveryLog.DiscoveryRefreshCompleted(
+            _logger,
+            totalCount: health.Count,
+            healthyCount: healthyCount,
+            unhealthyCount: health.Count - healthyCount);
 
         return health;
     }
