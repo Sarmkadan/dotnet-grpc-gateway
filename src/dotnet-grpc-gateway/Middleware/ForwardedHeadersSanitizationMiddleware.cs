@@ -28,6 +28,7 @@ public class ForwardedHeadersSanitizationMiddleware
 {
     private readonly RequestDelegate _next;
     private readonly ILogger<ForwardedHeadersSanitizationMiddleware> _logger;
+    private int _forwardedHeadersWarningLogged;
     private static readonly string[] _hopByHopHeaders = new[]
     {
         "Connection",
@@ -89,6 +90,7 @@ public class ForwardedHeadersSanitizationMiddleware
     /// <summary>
     /// Validates that ForwardedHeadersMiddleware is properly configured with KnownProxies/KnownNetworks.
     /// Logs a warning if the configuration appears insecure (e.g., empty KnownProxies/KnownNetworks).
+    /// The warning is written at most once per middleware instance, so it does not repeat on every request.
     /// </summary>
     /// <param name="context">The HTTP context</param>
     private void ValidateForwardedHeadersConfiguration(HttpContext context)
@@ -111,7 +113,8 @@ public class ForwardedHeadersSanitizationMiddleware
 
         // Check if the configuration is likely secure by examining the KnownProxies/KnownNetworks
         // Since we can't directly access ForwardedHeadersOptions, we log a general warning
-        if (_logger.IsEnabled(LogLevel.Warning))
+        if (_logger.IsEnabled(LogLevel.Warning) &&
+            Interlocked.CompareExchange(ref _forwardedHeadersWarningLogged, 1, 0) == 0)
         {
             _logger.LogWarning(
                 "Forwarded headers detected - ensure ForwardedHeadersMiddleware is configured with " +
@@ -123,22 +126,19 @@ public class ForwardedHeadersSanitizationMiddleware
     /// <summary>
     /// Removes hop-by-hop headers from the request headers collection.
     /// </summary>
+    /// <remarks>
+    /// Headers named in the Connection header are removed first, then the fixed list. A TE header
+    /// whose value is exactly <c>trailers</c> is kept, because gRPC over HTTP/2 requires it.
+    /// </remarks>
     /// <param name="headers">The request headers collection</param>
     /// <returns>The number of headers stripped</returns>
     private int StripHopByHopHeaders(IHeaderDictionary headers)
     {
         var strippedCount = 0;
+        var keepTrailers = headers.TryGetValue("TE", out var teHeader) &&
+                           string.Equals(teHeader.ToString(), "trailers", StringComparison.Ordinal);
 
-        // Remove each hop-by-hop header if present
-        foreach (var headerName in _hopByHopHeaders)
-        {
-            if (headers.Remove(headerName))
-            {
-                strippedCount++;
-            }
-        }
-
-        // Special handling for Connection header which may contain multiple headers
+        // Read Connection tokens before anything is removed, so they name headers that are still present
         if (headers.TryGetValue("Connection", out var connectionHeader))
         {
             var connectionValues = connectionHeader.ToString()
@@ -150,14 +150,27 @@ public class ForwardedHeadersSanitizationMiddleware
             // Remove each connection-specific header
             foreach (var connectionValue in connectionValues)
             {
+                if (keepTrailers && string.Equals(connectionValue, "TE", StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
                 if (headers.Remove(connectionValue))
                 {
                     strippedCount++;
                 }
             }
+        }
 
-            // Remove the Connection header itself
-            if (headers.Remove("Connection"))
+        // Remove each hop-by-hop header if present (this includes the Connection header itself)
+        foreach (var headerName in _hopByHopHeaders)
+        {
+            if (keepTrailers && string.Equals(headerName, "Te", StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            if (headers.Remove(headerName))
             {
                 strippedCount++;
             }
