@@ -4,6 +4,7 @@
 // CTO & Software Architect
 // =============================================================================
 
+using System.Diagnostics;
 using System.Net.Http.Json;
 using DotNetGrpcGateway.Utilities;
 
@@ -102,6 +103,7 @@ public class WebhookService : IWebhookService
     private readonly HttpClient _httpClient;
     private readonly ILogger<WebhookService> _logger;
     private readonly List<WebhookDelivery> _history = new();
+    private readonly object _historyLock = new();
     private const int MaxRetries = 3;
     private const int TimeoutSeconds = 10;
     private const int ServerErrorStatusCode = 500;
@@ -140,7 +142,7 @@ public class WebhookService : IWebhookService
             return new WebhookResult { Success = false, Message = InvalidUrlMessage };
         }
 
-        var startTime = DateTime.UtcNow;
+        var stopwatch = Stopwatch.StartNew();
         int attempt = 0;
         WebhookResult? result = null;
 
@@ -153,8 +155,8 @@ public class WebhookService : IWebhookService
                 using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(TimeoutSeconds));
                 using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, cts.Token);
 
-                var response = await _httpClient.PostAsJsonAsync(url, payload, linkedCts.Token);
-                var duration = (DateTime.UtcNow - startTime).TotalMilliseconds;
+                using var response = await _httpClient.PostAsJsonAsync(url, payload, linkedCts.Token);
+                var duration = stopwatch.Elapsed.TotalMilliseconds;
 
                 result = new WebhookResult
                 {
@@ -188,7 +190,11 @@ public class WebhookService : IWebhookService
             }
             catch (OperationCanceledException)
             {
-                var duration = (DateTime.UtcNow - startTime).TotalMilliseconds;
+                // Caller cancellation is not a timeout: stop immediately without retrying.
+                if (cancellationToken.IsCancellationRequested)
+                    throw;
+
+                var duration = stopwatch.Elapsed.TotalMilliseconds;
                 _logger.LogWarning("Webhook request timed out after {DurationMs}ms on attempt {Attempt}",
                     duration, attempt);
 
@@ -209,7 +215,7 @@ public class WebhookService : IWebhookService
             }
             catch (Exception ex)
             {
-                var duration = (DateTime.UtcNow - startTime).TotalMilliseconds;
+                var duration = stopwatch.Elapsed.TotalMilliseconds;
                 _logger.LogError(ex, "Error sending webhook to {Url} on attempt {Attempt}",
                     StringUtility.MaskSensitiveData(url), attempt);
 
@@ -233,18 +239,21 @@ public class WebhookService : IWebhookService
         // Record delivery in history
         if (result is not null)
         {
-            _history.Add(new WebhookDelivery
+            lock (_historyLock)
             {
-                Url = url,
-                DeliveredAt = result.DeliveredAt,
-                Success = result.Success,
-                StatusCode = result.StatusCode,
-                ErrorMessage = result.Message
-            });
+                _history.Add(new WebhookDelivery
+                {
+                    Url = url,
+                    DeliveredAt = result.DeliveredAt,
+                    Success = result.Success,
+                    StatusCode = result.StatusCode,
+                    ErrorMessage = result.Message
+                });
 
-            // Keep only recent history (last 1000 deliveries)
-            if (_history.Count > MaxHistoryEntries)
-                _history.RemoveRange(0, HistoryTrimCount);
+                // Keep only recent history (last 1000 deliveries)
+                if (_history.Count > MaxHistoryEntries)
+                    _history.RemoveRange(0, HistoryTrimCount);
+            }
         }
 
         return result ?? new WebhookResult { Success = false, Message = UnknownErrorMessage };
@@ -255,10 +264,14 @@ public class WebhookService : IWebhookService
     {
         ArgumentNullException.ThrowIfNull(url);
 
-        return await Task.FromResult(
-            _history.Where(h => h.Url.Equals(url, StringComparison.OrdinalIgnoreCase))
-                    .OrderByDescending(h => h.DeliveredAt)
-                    .ToList()
-        );
+        List<WebhookDelivery> snapshot;
+        lock (_historyLock)
+        {
+            snapshot = _history.Where(h => h.Url.Equals(url, StringComparison.OrdinalIgnoreCase))
+                               .OrderByDescending(h => h.DeliveredAt)
+                               .ToList();
+        }
+
+        return await Task.FromResult(snapshot);
     }
 }
