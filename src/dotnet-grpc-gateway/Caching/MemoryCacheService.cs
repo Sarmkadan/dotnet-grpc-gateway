@@ -79,12 +79,14 @@ public class MemoryCacheService : ICacheService
 
     public Task<CacheStatistics> GetStatisticsAsync()
     {
+        var (entryCount, sizeBytes) = MeasureEntries();
+
         return Task.FromResult(new CacheStatistics
         {
             HitCount = _hitCount,
             MissCount = _missCount,
-            EntryCount = _metadata.Count,
-            ApproximateSizeBytes = CalculateApproximateSize()
+            EntryCount = entryCount,
+            ApproximateSizeBytes = sizeBytes
         });
     }
 
@@ -126,12 +128,14 @@ public class MemoryCacheService : ICacheService
                 cacheOptions.SetAbsoluteExpiration(TimeSpan.FromMinutes(5));
             }
 
-            _cache.Set(key, value, cacheOptions);
+            // The metadata instance identifies this specific entry. The eviction callback removes it
+            // only while it is still the current one, so a newer Set for the same key is never dropped.
+            var metadata = new CacheEntryMetadata { CreatedAt = DateTime.UtcNow };
+            cacheOptions.RegisterPostEvictionCallback((_, _, _, _) =>
+                _metadata.TryRemove(new KeyValuePair<string, CacheEntryMetadata>(key, metadata)));
 
-            // Track metadata for statistics
-            _metadata.AddOrUpdate(key,
-                new CacheEntryMetadata { CreatedAt = DateTime.UtcNow, Size = EstimateSize(value) },
-                (_, _) => new CacheEntryMetadata { CreatedAt = DateTime.UtcNow, Size = EstimateSize(value) });
+            _metadata[key] = metadata;
+            _cache.Set(key, value, cacheOptions);
 
             _logger.LogDebug("Cache set for key: {Key}, Expiration: {Expiration}",
                 StringUtility.MaskSensitiveData(key), expiration?.ToString() ?? "default");
@@ -156,9 +160,31 @@ public class MemoryCacheService : ICacheService
         }
     }
 
-    private long CalculateApproximateSize()
+    /// <summary>
+    /// Counts live entries and estimates their size from the values currently in the cache.
+    /// Sizes are computed here rather than on Set so that the hot write path does not serialize values.
+    /// </summary>
+    private (int EntryCount, long SizeBytes) MeasureEntries()
     {
-        return _metadata.Values.Sum(m => m.Size);
+        var entryCount = 0;
+        long sizeBytes = 0;
+
+        foreach (var (key, metadata) in _metadata)
+        {
+            // Read the cache directly rather than through Get<T>, so statistics do not count as hits or misses.
+            if (_cache.TryGetValue(key, out var value))
+            {
+                entryCount++;
+                sizeBytes += EstimateSize(value);
+            }
+            else
+            {
+                // Expired or evicted entry whose metadata has not been removed yet.
+                _metadata.TryRemove(new KeyValuePair<string, CacheEntryMetadata>(key, metadata));
+            }
+        }
+
+        return (entryCount, sizeBytes);
     }
 
     private static long EstimateSize(object? value)
@@ -205,6 +231,5 @@ public class MemoryCacheService : ICacheService
     private class CacheEntryMetadata
     {
         public DateTime CreatedAt { get; set; }
-        public long Size { get; set; }
     }
 }
