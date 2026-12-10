@@ -16,73 +16,35 @@ namespace DotNetGrpcGateway.Extensions;
 public static class HttpContextExtensions
 {
     /// <summary>
-    /// Gets the client's IP address, accounting for proxies with proper security validation
+    /// Gets the client's IP address as resolved by ForwardedHeadersMiddleware
     /// </summary>
     /// <param name="context">The <see cref="HttpContext"/> instance</param>
-    /// <returns>The client IP address as a string, or "unknown" if not determinable</returns>
+    /// <returns>
+    /// The IPv4 dotted-quad string for IPv4 and IPv4-mapped IPv6 clients, otherwise the IPv6 string;
+    /// "unknown" when <see cref="ConnectionInfo.RemoteIpAddress"/> is null
+    /// </returns>
     /// <exception cref="ArgumentNullException">Thrown when <paramref name="context"/> is null</exception>
     /// <remarks>
-    /// This method properly handles X-Forwarded-For headers by:
-    /// <list type="bullet">
-    /// <item>Relying on ForwardedHeadersMiddleware to validate headers from trusted proxies</item>
-    /// <item>Taking the rightmost IP as the client IP (most recent proxy)</item>
-    /// <item>Validating IP addresses to prevent injection attacks</item>
-    /// <item>Falling back to RemoteIpAddress if no valid forwarded header is present</item>
-    /// </list>
+    /// X-Forwarded-For is never parsed here because clients can set it to any value. Trust decisions
+    /// are made by ForwardedHeadersMiddleware, which rewrites <see cref="ConnectionInfo.RemoteIpAddress"/>
+    /// only for requests from configured KnownProxies/KnownNetworks.
     /// </remarks>
     public static string GetClientIpAddress(this HttpContext context)
     {
         ArgumentNullException.ThrowIfNull(context);
 
-        // Check for X-Forwarded-For header first (set by proxies)
-        // The first IP in the chain is the original client IP
-        if (context.Request.Headers.TryGetValue("X-Forwarded-For", out var forwarded))
+        IPAddress? remoteIp = context.Connection.RemoteIpAddress;
+        if (remoteIp is null)
         {
-            var ips = forwarded.ToString().Split(',', StringSplitOptions.RemoveEmptyEntries);
-
-            if (ips.Length > 0)
-            {
-                // Take the first (leftmost) IP as the original client IP
-                var clientIp = ips[0].Trim();
-
-                // Validate the IP address format to prevent injection attacks
-                if (IsValidIpAddress(clientIp))
-                {
-                    return clientIp;
-                }
-            }
+            return "unknown";
         }
 
-        // Fall back to RemoteIpAddress
-        var remoteIp = context.Connection.RemoteIpAddress?.ToString();
-        return remoteIp ?? "unknown";
-
-        static bool IsValidIpAddress(string ipAddress)
+        if (remoteIp.IsIPv4MappedToIPv6)
         {
-            if (string.IsNullOrWhiteSpace(ipAddress))
-            {
-                return false;
-            }
-
-            // Check for IPv4 format
-            if (ipAddress.Contains('.') && !ipAddress.Contains(':'))
-            {
-                var parts = ipAddress.Split('.', StringSplitOptions.RemoveEmptyEntries);
-                if (parts.Length == 4 && parts.All(p => byte.TryParse(p, out _)))
-                {
-                    return true;
-                }
-            }
-
-            // Check for IPv6 format (simplified validation)
-            if (ipAddress.Contains(':') && !ipAddress.Contains('.'))
-            {
-                // Basic validation - IPv6 addresses can be complex but we just check format
-                return ipAddress.Split(':').Length >= 3;
-            }
-
-            return false;
+            remoteIp = remoteIp.MapToIPv4();
         }
+
+        return remoteIp.ToString();
     }
 
     /// <summary>

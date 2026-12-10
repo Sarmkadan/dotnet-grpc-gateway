@@ -34,7 +34,7 @@ public class HttpContextExtensionsTests
     }
 
     [Fact]
-    public void GetClientIpAddress_HappyPath_WithXForwardedFor_ReturnsFirstIp()
+    public void GetClientIpAddress_SpoofedXForwardedFor_IgnoresHeaderAndReturnsRemoteIpAddress()
     {
         // Arrange
         var connection = new Mock<ConnectionInfo>();
@@ -49,7 +49,45 @@ public class HttpContextExtensionsTests
         var result = _mockContext.Object.GetClientIpAddress();
 
         // Assert
-        Assert.Equal("203.0.113.1", result);
+        Assert.Equal("10.0.0.1", result);
+    }
+
+    [Fact]
+    public void GetClientIpAddress_RandomXForwardedForPerRequest_ReturnsSameRemoteIpAddress()
+    {
+        // Arrange
+        var connection = new Mock<ConnectionInfo>();
+        connection.Setup(c => c.RemoteIpAddress).Returns(System.Net.IPAddress.Parse("198.51.100.7"));
+        _mockContext.Setup(c => c.Connection).Returns(connection.Object);
+
+        // Act
+        var results = Enumerable.Range(0, 3).Select(i =>
+        {
+            _mockContext.Setup(c => c.Request.Headers).Returns(new HeaderDictionary
+            {
+                ["X-Forwarded-For"] = new StringValues($"192.0.2.{i + 1}")
+            });
+            return _mockContext.Object.GetClientIpAddress();
+        }).ToList();
+
+        // Assert
+        Assert.All(results, r => Assert.Equal("198.51.100.7", r));
+    }
+
+    [Fact]
+    public void GetClientIpAddress_IPv4MappedIPv6RemoteIpAddress_ReturnsIPv4Address()
+    {
+        // Arrange
+        var connection = new Mock<ConnectionInfo>();
+        connection.Setup(c => c.RemoteIpAddress).Returns(System.Net.IPAddress.Parse("::ffff:192.168.1.100"));
+        _mockContext.Setup(c => c.Connection).Returns(connection.Object);
+        _mockContext.Setup(c => c.Request.Headers).Returns(new HeaderDictionary());
+
+        // Act
+        var result = _mockContext.Object.GetClientIpAddress();
+
+        // Assert
+        Assert.Equal("192.168.1.100", result);
     }
 
     [Fact]
