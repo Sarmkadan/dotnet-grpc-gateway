@@ -2,6 +2,7 @@
 
 using System.Security.Claims;
 using DotNetGrpcGateway.Middleware;
+using DotNetGrpcGateway.Options;
 using FluentAssertions;
 using Microsoft.AspNetCore.Authentication;
 using Microsoft.AspNetCore.Http;
@@ -18,32 +19,40 @@ namespace DotNetGrpcGateway.Tests;
 /// </summary>
 public class ApiKeyAuthenticationHandlerTests
 {
-    private readonly Mock<IOptionsMonitor<AuthenticationSchemeOptions>> _optionsMonitorMock;
-    private readonly Mock<ILoggerFactory> _loggerFactoryMock;
+    private const string ValidApiKey = "test-key-0001";
+    private const string OtherApiKey = "test-key-0002";
+
     private readonly Mock<ILogger<ApiKeyAuthenticationHandler>> _loggerMock;
-    private readonly Mock<UrlEncoder> _urlEncoderMock;
-    private readonly ApiKeyAuthenticationHandler _handler;
     private readonly ILogger<ApiKeyAuthenticationHandlerTests> _logger = Microsoft.Extensions.Logging.Abstractions.NullLogger<ApiKeyAuthenticationHandlerTests>.Instance;
+    private readonly ApiKeyAuthenticationHandler _handler;
 
     public ApiKeyAuthenticationHandlerTests()
     {
-        _optionsMonitorMock = new Mock<IOptionsMonitor<AuthenticationSchemeOptions>>();
         _loggerMock = new Mock<ILogger<ApiKeyAuthenticationHandler>>();
-        _loggerFactoryMock = new Mock<ILoggerFactory>();
-        _urlEncoderMock = new Mock<UrlEncoder>();
+        _handler = CreateSut(ValidApiKey, OtherApiKey);
+    }
 
-        _loggerFactoryMock
+    private ApiKeyAuthenticationHandler CreateSut(params string[] apiKeys)
+    {
+        var optionsMonitorMock = new Mock<IOptionsMonitor<ApiKeyAuthenticationOptions>>();
+        var loggerFactoryMock = new Mock<ILoggerFactory>();
+        var urlEncoderMock = new Mock<UrlEncoder>();
+
+        loggerFactoryMock
             .Setup(x => x.CreateLogger(It.IsAny<string>()))
             .Returns(_loggerMock.Object);
 
-        _optionsMonitorMock
+        optionsMonitorMock
             .Setup(x => x.Get(It.IsAny<string>()))
-            .Returns(new AuthenticationSchemeOptions());
+            .Returns(new ApiKeyAuthenticationOptions
+            {
+                ApiKeys = new HashSet<string>(apiKeys, StringComparer.Ordinal)
+            });
 
-        _handler = new ApiKeyAuthenticationHandler(
-            _optionsMonitorMock.Object,
-            _loggerFactoryMock.Object,
-            _urlEncoderMock.Object);
+        return new ApiKeyAuthenticationHandler(
+            optionsMonitorMock.Object,
+            loggerFactoryMock.Object,
+            urlEncoderMock.Object);
     }
 
     [Fact]
@@ -75,7 +84,7 @@ public class ApiKeyAuthenticationHandlerTests
         _logger.LogInformation("Starting {TestName} with scheme {Scheme}", nameof(HandleAuthenticateAsync_ValidBearerToken_ReturnsSuccessWithClaims), scheme);
         ArgumentException.ThrowIfNullOrEmpty(scheme);
         // Arrange
-        var token = Guid.NewGuid().ToString();
+        var token = ValidApiKey;
         var context = new DefaultHttpContext();
         context.Request.Headers.Authorization = $"{scheme} {token}";
 
@@ -100,6 +109,28 @@ public class ApiKeyAuthenticationHandlerTests
         claims.Should().Contain(x => x.Type == ClaimTypes.NameIdentifier && x.Value == token);
         claims.Should().Contain(x => x.Type == "token_type" && x.Value == "api_key");
         _logger.LogInformation("Completed {TestName}", nameof(HandleAuthenticateAsync_ValidBearerToken_ReturnsSuccessWithClaims));
+    }
+
+    [Theory]
+    [InlineData(ValidApiKey)]
+    [InlineData(OtherApiKey)]
+    public async Task HandleAuthenticateAsync_ConfiguredKey_ReturnsSuccess(string apiKey)
+    {
+        // Arrange
+        var context = new DefaultHttpContext();
+        context.Request.Headers.Authorization = $"Bearer {apiKey}";
+
+        await _handler.InitializeAsync(
+            new AuthenticationScheme("ApiKey", "ApiKey", typeof(ApiKeyAuthenticationHandler)),
+            context);
+
+        // Act
+        var result = await _handler.AuthenticateAsync();
+
+        // Assert
+        result.Succeeded.Should().BeTrue();
+        result.Principal.Should().NotBeNull();
+        result.Principal!.Claims.Should().Contain(x => x.Type == ClaimTypes.NameIdentifier && x.Value == apiKey);
     }
 
     [Theory]
@@ -157,10 +188,11 @@ public class ApiKeyAuthenticationHandlerTests
     [Theory]
     [InlineData("Bearer not-a-guid")]
     [InlineData("Bearer 12345")]
-    [InlineData("Bearer abc")]
-    public async Task HandleAuthenticateAsync_InvalidTokenFormat_ReturnsFailResult(string authHeader)
+    [InlineData("Bearer 3f2504e0-4f89-11d3-9a0c-0305e82c3301")] // Valid GUID, but not a configured key
+    [InlineData("Bearer TEST-KEY-0001")] // Key comparison is case-sensitive
+    public async Task HandleAuthenticateAsync_UnknownApiKey_ReturnsFailResult(string authHeader)
     {
-        _logger.LogInformation("Starting {TestName} with header {AuthHeader}", nameof(HandleAuthenticateAsync_InvalidTokenFormat_ReturnsFailResult), authHeader);
+        _logger.LogInformation("Starting {TestName} with header {AuthHeader}", nameof(HandleAuthenticateAsync_UnknownApiKey_ReturnsFailResult), authHeader);
         ArgumentException.ThrowIfNullOrEmpty(authHeader);
         // Arrange
         var context = new DefaultHttpContext();
@@ -176,8 +208,51 @@ public class ApiKeyAuthenticationHandlerTests
         // Assert
         result.Succeeded.Should().BeFalse();
         result.Failure.Should().NotBeNull();
-        result.Failure?.Message.Should().Be("Invalid token format");
-        _logger.LogInformation("Completed {TestName}", nameof(HandleAuthenticateAsync_InvalidTokenFormat_ReturnsFailResult));
+        result.Failure?.Message.Should().Be("Invalid API key");
+        _logger.LogInformation("Completed {TestName}", nameof(HandleAuthenticateAsync_UnknownApiKey_ReturnsFailResult));
+    }
+
+    [Theory]
+    [InlineData("BearerX" + ValidApiKey)] // No space after the scheme
+    [InlineData("Bearer" + ValidApiKey)] // Scheme glued to the token
+    [InlineData("bearerX " + ValidApiKey)] // Wrong scheme with a space after it
+    public async Task HandleAuthenticateAsync_SchemeNotExactlyBearerSpace_ReturnsFailResult(string authHeader)
+    {
+        // Arrange
+        var context = new DefaultHttpContext();
+        context.Request.Headers.Authorization = authHeader;
+
+        await _handler.InitializeAsync(
+            new AuthenticationScheme("ApiKey", "ApiKey", typeof(ApiKeyAuthenticationHandler)),
+            context);
+
+        // Act
+        var result = await _handler.AuthenticateAsync();
+
+        // Assert
+        result.Succeeded.Should().BeFalse();
+        result.Failure.Should().NotBeNull();
+        result.Failure?.Message.Should().Be("Invalid Authorization header format");
+    }
+
+    [Fact]
+    public async Task HandleAuthenticateAsync_EmptyKeyList_RejectsConfiguredLookingKey()
+    {
+        // Arrange
+        var handler = CreateSut();
+        var context = new DefaultHttpContext();
+        context.Request.Headers.Authorization = $"Bearer {ValidApiKey}";
+
+        await handler.InitializeAsync(
+            new AuthenticationScheme("ApiKey", "ApiKey", typeof(ApiKeyAuthenticationHandler)),
+            context);
+
+        // Act
+        var result = await handler.AuthenticateAsync();
+
+        // Assert
+        result.Succeeded.Should().BeFalse();
+        result.Failure?.Message.Should().Be("Invalid API key");
     }
 
     [Fact]
@@ -203,11 +278,33 @@ public class ApiKeyAuthenticationHandlerTests
     }
 
     [Fact]
+    public async Task HandleAuthenticateAsync_HealthCheckEndpointWithUnknownKey_SkipsAuthentication()
+    {
+        // Arrange
+        var handler = CreateSut();
+        var context = new DefaultHttpContext();
+        context.Request.Path = "/health";
+        context.Request.Headers.Authorization = "Bearer wrong-key";
+
+        await handler.InitializeAsync(
+            new AuthenticationScheme("ApiKey", "ApiKey", typeof(ApiKeyAuthenticationHandler)),
+            context);
+
+        // Act
+        var result = await handler.AuthenticateAsync();
+
+        // Assert
+        result.Succeeded.Should().BeFalse();
+        result.Failure.Should().BeNull();
+        result.Ticket.Should().BeNull();
+    }
+
+    [Fact]
     public async Task HandleAuthenticateAsync_CaseInsensitiveHeaderName_ReturnsSuccess()
     {
         _logger.LogInformation("Starting {TestName}", nameof(HandleAuthenticateAsync_CaseInsensitiveHeaderName_ReturnsSuccess));
         // Arrange
-        var token = Guid.NewGuid().ToString();
+        var token = ValidApiKey;
         var context = new DefaultHttpContext();
         context.Request.Headers["authorization"] = $"Bearer {token}";
 

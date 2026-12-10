@@ -5,6 +5,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Security
+- **Breaking:** API key authentication now accepts only keys listed in `Gateway:Authentication:ApiKeys`. Previously any syntactically valid GUID was accepted as a bearer token. Deployments that relied on that must configure their keys, otherwise all authenticated requests are rejected (`/health` remains unauthenticated).
+- Bearer tokens are compared against configured keys in constant time.
+- The `Authorization` header must start with `Bearer ` (with a space). Values such as `BearerX<token>` or `Bearer<token>` are now rejected.
+
 ## [2.0.2] - 2026-05-03
 
 ### Fixed

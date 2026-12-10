@@ -93,7 +93,8 @@ services.AddSingleton<ICircuitBreakerService, CircuitBreakerService>();
     // Request context
 
     // Authentication
-    services.AddAuthentication("ApiKey").AddApiKeyAuthentication();
+    services.AddAuthentication("ApiKey").AddApiKeyAuthentication(options =>
+        builder.Configuration.GetSection("Gateway:Authentication").Bind(options));
 
     // Background services
     services.AddHostedService<HealthCheckBackgroundService>();
