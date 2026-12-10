@@ -52,7 +52,7 @@ public static class MetricsControllerExtensions
                 logger.LogError(ex, "Failed to generate Prometheus metrics");
                 return Results.Problem("Failed to generate metrics");
             }
-        });
+        }).AllowAnonymous();
 
         return app;
     }

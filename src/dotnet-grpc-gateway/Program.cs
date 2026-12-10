@@ -14,6 +14,7 @@ using DotNetGrpcGateway.Infrastructure;
 using DotNetGrpcGateway.Integration;
 using DotNetGrpcGateway.Middleware;
 using DotNetGrpcGateway.Services;
+using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.HttpOverrides;
 using Serilog;
 using DotNetGrpcGateway.Controllers;
@@ -95,6 +96,15 @@ services.AddSingleton<ICircuitBreakerService, CircuitBreakerService>();
     // Authentication
     services.AddAuthentication("ApiKey").AddApiKeyAuthentication(options =>
         builder.Configuration.GetSection("Gateway:Authentication").Bind(options));
+
+    // Every endpoint requires an authenticated caller unless it is explicitly marked AllowAnonymous
+    // (/health and /metrics). Without this, controllers that change routes and circuit breakers are open.
+    services.AddAuthorization(options =>
+    {
+        options.FallbackPolicy = new AuthorizationPolicyBuilder("ApiKey")
+            .RequireAuthenticatedUser()
+            .Build();
+    });
 
     // Background services
     services.AddHostedService<HealthCheckBackgroundService>();
@@ -183,7 +193,7 @@ app.UseMiddleware<ForwardedHeadersSanitizationMiddleware>();
     app.MapControllers();
 
 // Map health endpoints
-app.MapHealthChecks("/health");
+app.MapHealthChecks("/health").AllowAnonymous();
 app.MapPrometheusMetrics();
 
     Log.Information("Gateway starting on {ListenAddress}:{Port}", "0.0.0.0", 5000);
@@ -197,3 +207,6 @@ finally
 {
     Log.CloseAndFlush();
 }
+
+// Exposes the top-level Program to WebApplicationFactory<Program> in integration tests.
+public partial class Program { }

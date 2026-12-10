@@ -11,6 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Breaking:** API key authentication now accepts only keys listed in `Gateway:Authentication:ApiKeys`. Previously any syntactically valid GUID was accepted as a bearer token. Deployments that relied on that must configure their keys, otherwise all authenticated requests are rejected (`/health` remains unauthenticated).
 - Bearer tokens are compared against configured keys in constant time.
 - The `Authorization` header must start with `Bearer ` (with a space). Values such as `BearerX<token>` or `Bearer<token>` are now rejected.
+- **Breaking:** every controller endpoint (gateway routes and services, circuit breakers, load balancer, service discovery, request logs, reflection, metrics and the `api/health` controller) now requires an API key. Previously they were reachable anonymously. Clients must send `Authorization: Bearer <key>`. The `/health` and `/metrics` endpoints remain anonymous.
 
 ## [2.0.2] - 2026-05-03
 

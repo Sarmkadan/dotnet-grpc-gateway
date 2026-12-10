@@ -72,22 +72,29 @@ namespace DotNetGrpcGateway.Middleware
             // Store the context in the accessor - this will flow through async calls via AsyncLocal
             RequestContextAccessor.Current = requestContext;
 
+            // Headers must be set before the response starts; setting them after _next returns
+            // throws once the endpoint has written the body.
+            context.Response.OnStarting(() =>
+            {
+                // Propagate correlation ID to response headers for client visibility
+                if (!string.IsNullOrEmpty(requestContext.CorrelationId))
+                {
+                    context.Response.Headers.TryAdd("Correlation-ID", requestContext.CorrelationId);
+
+                    // Also add traceparent header if available from Activity
+                    var traceParent = requestContext.GetTraceParentHeader();
+                    if (!string.IsNullOrEmpty(traceParent))
+                    {
+                        context.Response.Headers.TryAdd("traceparent", traceParent);
+                    }
+                }
+
+                return Task.CompletedTask;
+            });
+
             try
             {
                 await _next(context);
-
-            // Propagate correlation ID to response headers for client visibility
-            if (!string.IsNullOrEmpty(requestContext.CorrelationId))
-            {
-                context.Response.Headers.TryAdd("Correlation-ID", requestContext.CorrelationId);
-
-                // Also add traceparent header if available from Activity
-                var traceParent = requestContext.GetTraceParentHeader();
-                if (!string.IsNullOrEmpty(traceParent))
-                {
-                    context.Response.Headers.TryAdd("traceparent", traceParent);
-                }
-            }
             }
             finally
             {
