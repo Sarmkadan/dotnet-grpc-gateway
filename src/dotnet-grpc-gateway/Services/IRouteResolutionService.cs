@@ -127,11 +127,16 @@ public class RouteResolutionService : IRouteResolutionService
         var routes = await _unitOfWork.Routes.GetActiveAsync();
 
         // Sort by priority (highest first) and find first match
-        var matchingRoute = routes
-            .OrderByDescending(x => x.Priority)
-            .FirstOrDefault(x => x.MatchesRequest(serviceName, methodName));
+        foreach (var route in routes.OrderByDescending(x => x.Priority))
+        {
+            if (route.MatchesRequest(serviceName, methodName, out var timedOut))
+                return route;
 
-        return matchingRoute;
+            if (timedOut)
+                _logger.LogWarning("Regex match for route {RouteId} timed out; treating as no match", route.Id);
+        }
+
+        return null;
     }
 
     public async Task<List<GatewayRoute>> GetRoutesForServiceAsync(int serviceId)

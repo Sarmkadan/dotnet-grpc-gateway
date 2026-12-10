@@ -4,6 +4,8 @@
 // CTO & Software Architect
 // =============================================================================
 
+using System.Text.RegularExpressions;
+
 namespace DotNetGrpcGateway.Domain;
 
 /// <summary>
@@ -11,6 +13,10 @@ namespace DotNetGrpcGateway.Domain;
 /// </summary>
 public class GatewayRoute
 {
+    private static readonly TimeSpan RegexMatchTimeout = TimeSpan.FromMilliseconds(100);
+
+    private (string Pattern, Regex Regex)? _compiledRegex;
+
     public int Id { get; set; }
 
     public string Pattern { get; set; } = null!;
@@ -75,13 +81,66 @@ public class GatewayRoute
 
     public bool MatchesRequest(string serviceName, string methodName)
     {
-        return MatchType switch
+        return MatchesRequest(serviceName, methodName, out _);
+    }
+
+    /// <summary>
+    /// Determines whether the route matches the given service and method, and reports whether a regex
+    /// evaluation was abandoned because it exceeded the match timeout.
+    /// </summary>
+    /// <param name="serviceName">The gRPC service name.</param>
+    /// <param name="methodName">The gRPC method name.</param>
+    /// <param name="timedOut">Set to <see langword="true"/> when a <see cref="RouteMatchType.Regex"/> match hit the
+    /// 100 ms timeout; the method then returns <see langword="false"/>. Otherwise <see langword="false"/>.</param>
+    /// <returns><see langword="true"/> if the route matches; otherwise, <see langword="false"/>.</returns>
+    /// <exception cref="ArgumentException">Thrown when <see cref="RouteMatchType.Regex"/> is used and <see cref="Pattern"/> is not a valid regular expression.</exception>
+    internal bool MatchesRequest(string serviceName, string methodName, out bool timedOut)
+    {
+        timedOut = false;
+        var input = $"{serviceName}.{methodName}";
+
+        switch (MatchType)
         {
-            RouteMatchType.ExactMatch => Pattern == $"{serviceName}.{methodName}",
-            RouteMatchType.Prefix => $"{serviceName}.{methodName}".StartsWith(Pattern),
-            RouteMatchType.Regex => System.Text.RegularExpressions.Regex.IsMatch($"{serviceName}.{methodName}", Pattern),
-            _ => false
-        };
+            case RouteMatchType.ExactMatch:
+                return Pattern == input;
+            case RouteMatchType.Prefix:
+                return input.StartsWith(Pattern, StringComparison.Ordinal);
+            case RouteMatchType.Regex:
+                try
+                {
+                    return GetRegex().IsMatch(input);
+                }
+                catch (RegexMatchTimeoutException)
+                {
+                    timedOut = true;
+                    return false;
+                }
+            default:
+                return false;
+        }
+    }
+
+    /// <summary>
+    /// Creates the regex used for <see cref="RouteMatchType.Regex"/> routes, with culture-invariant
+    /// matching and a bounded match time.
+    /// </summary>
+    /// <param name="pattern">The regular expression to compile.</param>
+    /// <returns>A compiled <see cref="Regex"/> with a 100 ms match timeout.</returns>
+    /// <exception cref="ArgumentException">Thrown when <paramref name="pattern"/> is not a valid regular expression.</exception>
+    internal static Regex CreateRegex(string pattern)
+    {
+        return new Regex(pattern, RegexOptions.CultureInvariant, RegexMatchTimeout);
+    }
+
+    private Regex GetRegex()
+    {
+        var cached = _compiledRegex;
+        if (cached is { } entry && entry.Pattern == Pattern)
+            return entry.Regex;
+
+        var regex = CreateRegex(Pattern);
+        _compiledRegex = (Pattern, regex);
+        return regex;
     }
 
     public void UpdateModifiedDate() => ModifiedAt = DateTime.UtcNow;

@@ -42,6 +42,10 @@ public static class GatewayRouteValidation
         {
             errors.Add("Pattern cannot exceed 1024 characters.");
         }
+        else if (value.MatchType == RouteMatchType.Regex && !CanCompileRegex(value.Pattern))
+        {
+            errors.Add("Pattern must be a valid regular expression when MatchType is Regex.");
+        }
 
         // Validate TargetServiceId
         if (value.TargetServiceId <= 0)
@@ -259,6 +263,19 @@ public static class GatewayRouteValidation
         }
 
         return errors.AsReadOnly();
+    }
+
+    private static bool CanCompileRegex(string pattern)
+    {
+        try
+        {
+            GatewayRoute.CreateRegex(pattern);
+            return true;
+        }
+        catch (ArgumentException)
+        {
+            return false;
+        }
     }
 
     /// <summary>

@@ -4,6 +4,8 @@
 // CTO & Software Architect
 // =====================================================================
 
+using System.Diagnostics;
+using System.Globalization;
 using FluentAssertions;
 using DotNetGrpcGateway.Domain;
 using Xunit;
@@ -221,6 +223,82 @@ public class GatewayRouteTests
         };
 
         route.MatchesRequest("UserService", "GetUser").Should().BeFalse();
+    }
+
+    /// <summary>
+    /// Verifies that a catastrophically backtracking pattern is cut off by the regex match timeout
+    /// and reported as a non-match instead of hanging the request.
+    /// </summary>
+    [Fact]
+    public void MatchesRequest_CatastrophicRegex_ReturnsFalseWithinTimeout()
+    {
+        var route = new GatewayRoute
+        {
+            Pattern = "^(a+)+$",
+            MatchType = RouteMatchType.Regex
+        };
+        var serviceName = new string('a', 40);
+
+        var stopwatch = Stopwatch.StartNew();
+        var matched = route.MatchesRequest(serviceName, "!");
+        stopwatch.Stop();
+
+        matched.Should().BeFalse();
+        stopwatch.Elapsed.Should().BeLessThan(TimeSpan.FromSeconds(5));
+    }
+
+    /// <summary>
+    /// Verifies that a prefix match uses ordinal comparison under the Turkish culture, so the
+    /// culture-specific handling of the dotted and dotless 'I' and ignorable characters does not
+    /// produce a match for a non-prefix input.
+    /// </summary>
+    [Fact]
+    public void MatchesRequest_PrefixUnderTurkishCulture_UsesOrdinalComparison()
+    {
+        var previousCulture = CultureInfo.CurrentCulture;
+        CultureInfo.CurrentCulture = new CultureInfo("tr-TR");
+        try
+        {
+            var route = new GatewayRoute
+            {
+                Pattern = "I",
+                MatchType = RouteMatchType.Prefix
+            };
+
+            route.MatchesRequest("IService", "Get").Should().BeTrue();
+            route.MatchesRequest("\u00ADIService", "Get").Should().BeFalse();
+            route.MatchesRequest("\u0131Service", "Get").Should().BeFalse();
+        }
+        finally
+        {
+            CultureInfo.CurrentCulture = previousCulture;
+        }
+    }
+
+    /// <summary>
+    /// Verifies that validation reports a regex pattern that does not compile and accepts one that does.
+    /// </summary>
+    [Fact]
+    public void Validate_RegexPattern_RejectsInvalidExpression()
+    {
+        var invalid = new GatewayRoute
+        {
+            Id = 1,
+            Pattern = "UserService\\.(Get",
+            TargetServiceId = 1,
+            MatchType = RouteMatchType.Regex
+        };
+        var valid = new GatewayRoute
+        {
+            Id = 1,
+            Pattern = "UserService\\.(Get|Create)User",
+            TargetServiceId = 1,
+            MatchType = RouteMatchType.Regex
+        };
+
+        GatewayRouteValidation.Validate(invalid).Should().ContainSingle()
+            .Which.Should().Contain("regular expression");
+        GatewayRouteValidation.Validate(valid).Should().BeEmpty();
     }
 
     /// <summary>
