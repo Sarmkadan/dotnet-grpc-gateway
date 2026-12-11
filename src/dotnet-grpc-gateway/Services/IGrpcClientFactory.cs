@@ -44,6 +44,21 @@ public interface IGrpcClientFactory
     Task<T> InvokeAsync<T>(GrpcService service, string methodName, object request, CancellationToken cancellationToken = default) where T : class;
 
     /// <summary>
+    /// Invokes a unary gRPC method with an explicit per-call deadline.
+    /// </summary>
+    /// <typeparam name="T">The expected response type.</typeparam>
+    /// <param name="service">The target gRPC service.</param>
+    /// <param name="methodName">The gRPC method name to invoke.</param>
+    /// <param name="request">The request payload to serialize and send.</param>
+    /// <param name="callTimeout">The upstream deadline for the call, or <see langword="null"/> to use the default of 30 seconds. Must be positive when specified.</param>
+    /// <param name="cancellationToken">Token to cancel the call; cancellation by the caller is not reported as a timeout.</param>
+    /// <returns>The deserialized response of type <typeparamref name="T"/>.</returns>
+    /// <exception cref="ArgumentOutOfRangeException"><paramref name="callTimeout"/> is zero or negative.</exception>
+    /// <exception cref="DotNetGrpcGateway.Exceptions.TimeoutException">The upstream did not respond within <paramref name="callTimeout"/>.</exception>
+    /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> was canceled by the caller.</exception>
+    Task<T> InvokeAsync<T>(GrpcService service, string methodName, object request, TimeSpan? callTimeout, CancellationToken cancellationToken = default) where T : class;
+
+    /// <summary>
     /// Invokes a server-streaming gRPC method and returns the response body as a readable stream.
     /// Uses <see cref="HttpCompletionOption.ResponseHeadersRead"/> for efficient streaming.
     /// </summary>
@@ -53,5 +68,20 @@ public interface IGrpcClientFactory
     /// <param name="cancellationToken">Token to cancel the call.</param>
     /// <returns>A <see cref="Stream"/> for reading the server-streamed response.</returns>
     Task<Stream> InvokeStreamingAsync(GrpcService service, string methodName, object request, CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Invokes a server-streaming gRPC method with an explicit deadline for receiving the response headers.
+    /// The deadline does not bound reads from the returned stream, which remain governed by <paramref name="cancellationToken"/>.
+    /// </summary>
+    /// <param name="service">The target gRPC service.</param>
+    /// <param name="methodName">The gRPC method name to invoke.</param>
+    /// <param name="request">The request payload.</param>
+    /// <param name="callTimeout">The deadline for response headers, or <see langword="null"/> to use the default of 30 seconds. Must be positive when specified.</param>
+    /// <param name="cancellationToken">Token to cancel the call; cancellation by the caller is not reported as a timeout.</param>
+    /// <returns>A <see cref="Stream"/> for reading the server-streamed response.</returns>
+    /// <exception cref="ArgumentOutOfRangeException"><paramref name="callTimeout"/> is zero or negative.</exception>
+    /// <exception cref="DotNetGrpcGateway.Exceptions.TimeoutException">The upstream did not return response headers within <paramref name="callTimeout"/>.</exception>
+    /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> was canceled by the caller.</exception>
+    Task<Stream> InvokeStreamingAsync(GrpcService service, string methodName, object request, TimeSpan? callTimeout, CancellationToken cancellationToken = default);
 }
 

@@ -19,6 +19,7 @@ public class GrpcClientFactory : IGrpcClientFactory
     private readonly HttpClient _httpClient;
     private readonly ILogger<GrpcClientFactory> _logger;
     private readonly Dictionary<int, HttpClient> _clientCache = new();
+    private static readonly TimeSpan DefaultCallTimeout = TimeSpan.FromMilliseconds(GatewayConstants.DefaultRequestTimeoutMs);
 
     public GrpcClientFactory(HttpClient httpClient, ILogger<GrpcClientFactory> logger)
     {
@@ -56,7 +57,11 @@ public class GrpcClientFactory : IGrpcClientFactory
             handler.ServerCertificateCustomValidationCallback = (_, _, _, _) => true;
         }
 
-        var timeout = routeChannelOptions?.CallTimeout ?? TimeSpan.FromSeconds(30);
+        // Unrouted clients are cached and shared across calls, so they carry no HttpClient-level cap:
+        // each InvokeAsync/InvokeStreamingAsync call enforces its own deadline instead.
+        var timeout = routeChannelOptions is null
+            ? Timeout.InfiniteTimeSpan
+            : routeChannelOptions.CallTimeout ?? DefaultCallTimeout;
         var client = new HttpClient(handler)
         {
             BaseAddress = new Uri(service.GetEndpointUri()),
@@ -94,7 +99,12 @@ public class GrpcClientFactory : IGrpcClientFactory
         return client;
     }
 
-    public async Task<T> InvokeAsync<T>(GrpcService service, string methodName, object request, CancellationToken cancellationToken = default) where T : class
+    /// <inheritdoc/>
+    public Task<T> InvokeAsync<T>(GrpcService service, string methodName, object request, CancellationToken cancellationToken = default) where T : class
+        => InvokeAsync<T>(service, methodName, request, callTimeout: null, cancellationToken);
+
+    /// <inheritdoc/>
+    public async Task<T> InvokeAsync<T>(GrpcService service, string methodName, object request, TimeSpan? callTimeout, CancellationToken cancellationToken = default) where T : class
     {
         if (service is null)
             throw new ArgumentNullException(nameof(service));
@@ -105,12 +115,15 @@ public class GrpcClientFactory : IGrpcClientFactory
         if (request is null)
             throw new ArgumentNullException(nameof(request));
 
+        var timeout = ResolveCallTimeout(callTimeout);
+        using var deadline = CreateDeadline(cancellationToken, timeout);
+
         try
         {
             var client = CreateHttpClient(service);
 
             // In real implementation, would serialize request and call gRPC service
-            var response = await client.GetAsync($"/{service.ServiceFullName}/{methodName}", cancellationToken);
+            var response = await client.GetAsync($"/{service.ServiceFullName}/{methodName}", deadline.Token);
 
             if (!response.IsSuccessStatusCode)
             {
@@ -121,11 +134,20 @@ public class GrpcClientFactory : IGrpcClientFactory
                 throw new HttpRequestException($"Service returned {response.StatusCode}");
             }
 
-            var content = await response.Content.ReadAsStringAsync(cancellationToken);
+            var content = await response.Content.ReadAsStringAsync(deadline.Token);
             _logger.LogDebug("Response from {Service}.{Method}: {Content}", service.Name, methodName, content);
 
             // In real implementation, would deserialize response to T
             return default!;
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            // The caller went away; this is not an upstream failure, so it is rethrown unlogged as an error.
+            throw;
+        }
+        catch (OperationCanceledException) when (deadline.IsCancellationRequested)
+        {
+            throw UpstreamTimeout(service, methodName, timeout);
         }
         catch (Exception ex)
         {
@@ -134,10 +156,18 @@ public class GrpcClientFactory : IGrpcClientFactory
         }
     }
 
-    public async Task<Stream> InvokeStreamingAsync(GrpcService service, string methodName, object request, CancellationToken cancellationToken = default)
+    /// <inheritdoc/>
+    public Task<Stream> InvokeStreamingAsync(GrpcService service, string methodName, object request, CancellationToken cancellationToken = default)
+        => InvokeStreamingAsync(service, methodName, request, callTimeout: null, cancellationToken);
+
+    /// <inheritdoc/>
+    public async Task<Stream> InvokeStreamingAsync(GrpcService service, string methodName, object request, TimeSpan? callTimeout, CancellationToken cancellationToken = default)
     {
         if (service is null)
             throw new ArgumentNullException(nameof(service));
+
+        var timeout = ResolveCallTimeout(callTimeout);
+        using var deadline = CreateDeadline(cancellationToken, timeout);
 
         try
         {
@@ -145,18 +175,52 @@ public class GrpcClientFactory : IGrpcClientFactory
             var response = await client.GetAsync(
                 $"/{service.ServiceFullName}/{methodName}",
                 HttpCompletionOption.ResponseHeadersRead,
-                cancellationToken);
+                deadline.Token);
 
             if (!response.IsSuccessStatusCode)
                 throw new HttpRequestException($"Service returned {response.StatusCode}");
 
             return await response.Content.ReadAsStreamAsync(cancellationToken);
         }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (OperationCanceledException) when (deadline.IsCancellationRequested)
+        {
+            throw UpstreamTimeout(service, methodName, timeout);
+        }
         catch (Exception ex)
         {
             _logger.LogError(ex, "Error invoking streaming {Service}.{Method}", service.Name, methodName);
             throw;
         }
+    }
+
+    private static TimeSpan ResolveCallTimeout(TimeSpan? callTimeout)
+    {
+        var timeout = callTimeout ?? DefaultCallTimeout;
+        if (timeout <= TimeSpan.Zero)
+            throw new ArgumentOutOfRangeException(nameof(callTimeout), timeout, "Call timeout must be positive.");
+
+        return timeout;
+    }
+
+    private static CancellationTokenSource CreateDeadline(CancellationToken cancellationToken, TimeSpan timeout)
+    {
+        var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        deadline.CancelAfter(timeout);
+        return deadline;
+    }
+
+    private DotNetGrpcGateway.Exceptions.TimeoutException UpstreamTimeout(GrpcService service, string methodName, TimeSpan timeout)
+    {
+        var timeoutMs = (int)timeout.TotalMilliseconds;
+        _logger.LogWarning(
+            "Upstream call {Service}.{Method} exceeded its {TimeoutMs}ms deadline",
+            service.Name, methodName, timeoutMs);
+
+        return new DotNetGrpcGateway.Exceptions.TimeoutException($"{service.Name}.{methodName}", timeoutMs);
     }
 
     public void ClearClientCache()

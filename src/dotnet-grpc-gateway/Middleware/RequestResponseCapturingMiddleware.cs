@@ -25,6 +25,11 @@ public class RequestResponseCapturingMiddleware
     private readonly RequestDelegate _next;
     private readonly ILogger<RequestResponseCapturingMiddleware> _logger;
 
+    /// <summary>
+    /// Status recorded when the client closed the connection before the response completed (nginx convention).
+    /// </summary>
+    private const int ClientClosedRequestStatusCode = 499;
+
     private static readonly HashSet<string> SensitiveHeaders =
         new(StringComparer.OrdinalIgnoreCase) { "Authorization", "Cookie", "X-Api-Key" };
 
@@ -45,6 +50,7 @@ public class RequestResponseCapturingMiddleware
         context.Response.Body = responseBuffer;
 
         string? errorMessage = null;
+        Exception? failure = null;
 
         try
         {
@@ -52,6 +58,7 @@ public class RequestResponseCapturingMiddleware
         }
         catch (Exception ex)
         {
+            failure = ex;
             errorMessage = ex.Message;
             throw;
         }
@@ -64,7 +71,7 @@ public class RequestResponseCapturingMiddleware
                 var logService = context.RequestServices.GetService<IRequestLogService>();
                 if (logService is not null)
                 {
-                    var entry = BuildEntry(context, stopwatch.ElapsedMilliseconds, responseBuffer.Length, errorMessage);
+                    var entry = BuildEntry(context, stopwatch.ElapsedMilliseconds, responseBuffer.Length, errorMessage, failure);
                     logService.Append(entry);
                 }
             }
@@ -83,7 +90,8 @@ public class RequestResponseCapturingMiddleware
         HttpContext context,
         long elapsedMs,
         long responseBodyBytes,
-        string? errorMessage)
+        string? errorMessage,
+        Exception? failure)
     {
         var request = context.Request;
         var response = context.Response;
@@ -107,7 +115,7 @@ public class RequestResponseCapturingMiddleware
             Method = request.Method,
             Path = path,
             GrpcMethod = grpcMethod,
-            HttpStatusCode = response.StatusCode,
+            HttpStatusCode = ResolveStatusCode(context, failure),
             DurationMs = elapsedMs,
             ClientIp = context.GetClientIpAddress(),
             UpstreamAddress = upstream,
@@ -117,4 +125,16 @@ public class RequestResponseCapturingMiddleware
             ErrorMessage = errorMessage
         };
     }
+
+    /// <summary>
+    /// Maps a failed request to the status it is logged with: a caller abort becomes 499 and a
+    /// gateway exception keeps the status it carries (504 for upstream timeouts). Otherwise the
+    /// status already on the response is used.
+    /// </summary>
+    private static int ResolveStatusCode(HttpContext context, Exception? failure) => failure switch
+    {
+        OperationCanceledException when context.RequestAborted.IsCancellationRequested => ClientClosedRequestStatusCode,
+        GatewayException gateway => gateway.HttpStatusCode ?? context.Response.StatusCode,
+        _ => context.Response.StatusCode
+    };
 }
