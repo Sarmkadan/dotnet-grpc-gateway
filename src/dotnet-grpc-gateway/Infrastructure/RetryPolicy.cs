@@ -4,6 +4,8 @@
 // CTO & Software Architect
 // =============================================================================
 
+using System.Globalization;
+using Grpc.Core;
 using Microsoft.Extensions.Logging;
 
 namespace DotNetGrpcGateway.Infrastructure;
@@ -17,7 +19,9 @@ public class RetryPolicy : IRetryPolicy
     private readonly RetryPolicyOptions _options;
     private readonly ITransientExceptionClassifier _classifier;
     private readonly ILogger<RetryPolicy> _logger;
-    private readonly Random _random = new();
+
+    /// <summary>gRFC A6 trailer carrying the server-requested delay, in milliseconds, before the next attempt.</summary>
+    private const string RetryPushbackMetadataKey = "grpc-retry-pushback-ms";
 
     /// <summary>
     /// Initializes a new instance of the <see cref="RetryPolicy"/> class.
@@ -77,7 +81,8 @@ public class RetryPolicy : IRetryPolicy
             }
             catch (Exception ex) when (ex is not OperationCanceledException && ShouldRetry(ex, attempt))
             {
-                await DelayBeforeRetryAsync(operationName, attempt, ex, timeoutCts.Token).ConfigureAwait(false);
+                await DelayBeforeRetryAsync(operationName, attempt, ex, cancellationToken, timeoutCts.Token)
+                    .ConfigureAwait(false);
             }
             catch (OperationCanceledException)
                 when (cancellationToken.IsCancellationRequested is false && timeoutCts.IsCancellationRequested)
@@ -118,11 +123,18 @@ public class RetryPolicy : IRetryPolicy
     }
 
     private bool ShouldRetry(Exception exception, int attempt) =>
-        attempt < _options.MaxAttempts && _classifier.IsTransient(exception);
+        attempt < _options.MaxAttempts
+        && _classifier.IsTransient(exception)
+        && GetServerPushbackMs(exception) is not < 0;
 
-    private async Task DelayBeforeRetryAsync(string operationName, int attempt, Exception exception, CancellationToken cancellationToken)
+    private async Task DelayBeforeRetryAsync(
+        string operationName,
+        int attempt,
+        Exception exception,
+        CancellationToken callerToken,
+        CancellationToken timeoutToken)
     {
-        var delay = ComputeDelayWithJitter(attempt);
+        var delay = GetRetryDelay(attempt, exception);
 
         _logger.LogWarning(
             exception,
@@ -134,14 +146,46 @@ public class RetryPolicy : IRetryPolicy
 
         try
         {
-            await Task.Delay(delay, cancellationToken).ConfigureAwait(false);
+            await Task.Delay(delay, timeoutToken).ConfigureAwait(false);
         }
-        catch (OperationCanceledException)
+        catch (OperationCanceledException) when (!callerToken.IsCancellationRequested)
         {
             throw new OperationCanceledException(
                 $"Operation '{operationName}' exceeded the total retry timeout of {_options.TotalTimeout} while waiting to retry.",
-                cancellationToken);
+                timeoutToken);
         }
+    }
+
+    private TimeSpan GetRetryDelay(int attempt, Exception exception)
+    {
+        var pushbackMs = GetServerPushbackMs(exception);
+        if (pushbackMs is null)
+            return ComputeDelayWithJitter(attempt);
+
+        // Server-provided pushback is used as-is (no jitter), bounded by MaxDelay.
+        var cappedMs = Math.Min(pushbackMs.Value, _options.MaxDelay.TotalMilliseconds);
+        return TimeSpan.FromMilliseconds(cappedMs);
+    }
+
+    /// <summary>
+    /// Reads the <c>grpc-retry-pushback-ms</c> trailer from an <see cref="RpcException"/>.
+    /// </summary>
+    /// <returns>
+    /// The requested delay in milliseconds (negative means do not retry), or <see langword="null"/>
+    /// when the exception is not an <see cref="RpcException"/>, the trailer is absent, or its value is not an integer.
+    /// </returns>
+    private static double? GetServerPushbackMs(Exception exception)
+    {
+        if (exception is not RpcException rpc)
+            return null;
+
+        var entry = rpc.Trailers?.Get(RetryPushbackMetadataKey);
+        if (entry is null)
+            return null;
+
+        return long.TryParse(entry.Value, NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out var ms)
+            ? ms
+            : null;
     }
 
     private TimeSpan ComputeDelayWithJitter(int attempt)
@@ -150,7 +194,7 @@ public class RetryPolicy : IRetryPolicy
         var cappedMs = Math.Min(exponentialMs, _options.MaxDelay.TotalMilliseconds);
 
         var jitterRange = cappedMs * _options.JitterFactor;
-        var jitterMs = (_random.NextDouble() * 2.0 - 1.0) * jitterRange;
+        var jitterMs = (Random.Shared.NextDouble() * 2.0 - 1.0) * jitterRange;
 
         var finalMs = Math.Max(0, cappedMs + jitterMs);
         return TimeSpan.FromMilliseconds(finalMs);
